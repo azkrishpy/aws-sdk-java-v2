@@ -69,15 +69,23 @@ public class InMemoryPublisher implements Publisher<ByteBuffer> {
             }
 
             private void fulfillDemand() {
-                do {
-                    if (sending.compareAndSet(false, true)) {
-                        try {
-                            send();
-                        } finally {
-                            sending.set(false);
-                        }
-                    }
-                } while (!done.get() && demand.get() > 0);
+                // Acquire-or-return: if another (outer) frame already owns the send loop, leave immediately.
+                // Demand has already been bumped via request(), so the owning frame's drain loop will observe
+                // it and send the data. This bounds the synchronous Publisher<->Subscriber recursion that
+                // occurs when a subscriber re-requests from within onNext (Reactive Streams Rule 3.3), e.g.
+                // ByteBufferStoringSubscriber used by the CRT client. The previous "spin until I acquire
+                // sending" loop live-locked in that case: the re-entrant call could never win the CAS while
+                // the outer frame held it parked in onNext, yet demand.get() > 0 kept the loop spinning.
+                if (!sending.compareAndSet(false, true)) {
+                    return;
+                }
+                try {
+                    do {
+                        send();
+                    } while (!done.get() && demand.get() > 0);
+                } finally {
+                    sending.set(false);
+                }
             }
 
             private void send() {
