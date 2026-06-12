@@ -15,82 +15,81 @@
 
 package software.amazon.awssdk.http.auth.aws.internal.signer.io;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
+import software.amazon.awssdk.utils.async.ByteBufferStoringSubscriber;
+import software.amazon.awssdk.utils.async.ByteBufferStoringSubscriber.TransferResult;
 
 class InMemoryPublisherTest {
 
     private static List<ByteBuffer> chunks(int count) {
         List<ByteBuffer> data = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            data.add(ByteBuffer.wrap(("chunk-" + i).getBytes(StandardCharsets.UTF_8)));
+            data.add(ByteBuffer.wrap(("chunk-" + i + ";").getBytes(UTF_8)));
         }
         return data;
     }
 
+    private static String contentOf(List<ByteBuffer> chunks) {
+        StringBuilder sb = new StringBuilder();
+        chunks.forEach(b -> sb.append(UTF_8.decode(b.duplicate())));
+        return sb.toString();
+    }
+
     /**
-     * Reproduces the live-lock fixed by gating {@code fulfillDemand()} with an acquire-or-return CAS.
+     * Reproduces the live-lock fixed by gating {@code fulfillDemand()} with an acquire-or-return CAS, using the
+     * <em>actual</em> consumer that exposed the bug: {@link ByteBufferStoringSubscriber}, driven exactly the way the
+     * CRT HTTP client's {@code CrtRequestBodyAdapter.sendRequestBody} drives it (subscribe once, then repeatedly
+     * {@code transferTo} a buffer until {@code END_OF_STREAM}).
      *
-     * <p>A conformant subscriber is allowed to call {@link Subscription#request(long)} synchronously from
-     * within {@link Subscriber#onNext} (Reactive Streams Rule 3.3). {@code ByteBufferStoringSubscriber},
-     * used by the CRT async HTTP client, does exactly this. With the previous "spin until acquired"
-     * implementation of {@code fulfillDemand()}, the re-entrant request could never win the {@code sending}
-     * CAS (the outer frame held it while parked in {@code onNext}), yet {@code demand > 0} kept the loop
-     * spinning forever on the same thread, hanging the calling thread.
+     * <p>{@link ByteBufferStoringSubscriber} calls {@link Subscription#request(long)} synchronously from within
+     * {@link Subscriber#onNext} (via {@code maybeRequestMore}) - permitted by Reactive Streams Rule 3.3. With the
+     * previous "spin until acquired" {@code fulfillDemand()}, that re-entrant request could never win the
+     * {@code sending} CAS while the outer frame held it parked in {@code onNext}, yet {@code demand > 0} kept the
+     * loop spinning forever on the calling thread - hanging {@code subscribe()} itself.
      *
-     * <p>The preemptive timeout turns that hang into a test failure rather than an indefinite block.
+     * <p>The {@code minimumBytesBuffered} is set well above the total payload so the subscriber re-requests on every
+     * {@code onNext}, which is the condition that triggered the hang. The preemptive timeout turns a regression back
+     * into a failing (rather than indefinitely hanging) test.
      */
     @Test
-    void subscriberThatReRequestsFromOnNext_deliversAllElementsWithoutLiveLock() {
+    void crtStyleSubscriberDrainsAllData_withoutLiveLock() {
         List<ByteBuffer> data = chunks(8);
+        String expected = contentOf(data);
 
-        AtomicInteger received = new AtomicInteger(0);
-        AtomicBoolean completed = new AtomicBoolean(false);
-        AtomicBoolean errored = new AtomicBoolean(false);
-
+        // Larger than the whole payload, so maybeRequestMore() re-requests inside every onNext (the hang condition).
+        ByteBufferStoringSubscriber subscriber = new ByteBufferStoringSubscriber(1024 * 1024);
         InMemoryPublisher publisher = new InMemoryPublisher(data);
 
-        assertTimeoutPreemptively(Duration.ofSeconds(10), () ->
-            publisher.subscribe(new Subscriber<ByteBuffer>() {
-                private Subscription subscription;
+        String received = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            // CrtRequestBodyAdapter subscribes the ByteBufferStoringSubscriber exactly once.
+            // On the buggy publisher this call never returns (single-thread live-lock).
+            publisher.subscribe(subscriber);
 
-                @Override
-                public void onSubscribe(Subscription s) {
-                    this.subscription = s;
-                    s.request(1);
-                }
+            // Then it pulls bytes synchronously, like sendRequestBody(bodyBytesOut) does.
+            StringBuilder sb = new StringBuilder();
+            ByteBuffer out = ByteBuffer.allocate(16);
+            TransferResult result;
+            do {
+                out.clear();
+                result = subscriber.transferTo(out);
+                out.flip();
+                byte[] bytes = new byte[out.remaining()];
+                out.get(bytes);
+                sb.append(new String(bytes, UTF_8));
+            } while (result != TransferResult.END_OF_STREAM);
+            return sb.toString();
+        });
 
-                @Override
-                public void onNext(ByteBuffer byteBuffer) {
-                    received.incrementAndGet();
-                    // Synchronous re-request from within onNext - the case that previously live-locked.
-                    subscription.request(1);
-                }
-
-                @Override
-                public void onError(Throwable t) {
-                    errored.set(true);
-                }
-
-                @Override
-                public void onComplete() {
-                    completed.set(true);
-                }
-            }));
-
-        assertThat(received.get()).isEqualTo(8);
-        assertThat(completed.get()).isTrue();
-        assertThat(errored.get()).isFalse();
+        assertThat(received).isEqualTo(expected);
     }
 }
